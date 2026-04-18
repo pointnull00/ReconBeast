@@ -1,0 +1,279 @@
+#!/bin/bash
+##todo 
+#portscanning , active subdomain 
+# --- COLORS ---
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+BLUE='\033[0;34m'
+YELLOW='\033[1;33m'
+NC='\033[0m'
+
+# --- CONFIG & DEFAULTS ---
+TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+OUTPUT_DIR="recon_results_$TIMESTAMP"
+SKIP_MODULES=""
+GITHUB_TOKEN=""
+CHAOS_TOKEN=""
+
+# --- BANNER ---
+banner() {
+    echo -e "${BLUE}"
+    echo "  ____                        ____             "
+    echo " |  _ \ ___  ___ ___  _ __   | __ ) _   _  __ _ "
+    echo " | |_) / _ \/ __/ _ \| '_ \  |  _ \| | | |/ _' |"
+    echo " |  _ <  __/ (_| (_) | | | | | |_) | |_| | (_| |"
+    echo " |_| \_\___|\___\___/|_| |_| |____/ \__,_|\__, |"
+    echo "                                          |___/ "
+    echo -e "           [ Build by Gemini - 2026 ]${NC}\n"
+}
+
+# --- HELP MENU ---
+show_help() {
+    echo -e "${YELLOW}Usage: ./recon.sh -l <list.txt> [options]${NC}"
+    echo ""
+    echo "MANDATORY:"
+    echo "  -l, --list           File containing target domains"
+    echo ""
+    echo "OPTIONAL:"
+    echo "  -o, --output         Custom output folder name"
+    echo "  --github-token       GitHub API Token for subdomains"
+    echo "  --chaos-token        Chaos API Key"
+    echo "  --skip               Modules to skip (e.g., 'nuclei,screenshots')"
+    echo "  -h, --help           Display this help menu"
+    echo ""
+}
+
+# --- ARGUMENT PARSING ---
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    -l|--list) LIST="$2"; shift 2 ;;
+    -o|--output) OUTPUT_DIR="$2"; shift 2 ;;
+    --github-token) GITHUB_TOKEN="$2"; shift 2 ;;
+    --chaos-token) CHAOS_TOKEN="$2"; shift 2 ;;
+    --skip) SKIP_MODULES="$2"; shift 2 ;;
+    -h|--help) show_help; exit 0 ;;
+    *) echo -e "${RED}Unknown argument: $1${NC}"; show_help; exit 1 ;;
+  esac
+done
+
+if [[ -z "$LIST" ]]; then
+    echo -e "${RED}[!] Error: Target list (-l) is required.${NC}"
+    show_help
+    exit 1
+fi
+
+# --- FOLDER STRUCTURE ---
+create_workspace() {
+    local domain=$1
+    # Sanitize domain for folder name (Uppercase)
+    DIR_NAME=$(echo "$domain" | tr '[:lower:]' '[:upper:]' | sed 's/[^A-Z0-9.-]/_/g')
+    TARGET_PATH="$OUTPUT_DIR/$DIR_NAME"
+    
+    mkdir -p "$TARGET_PATH"/{subdomains,httpx,screenshots,javascript,js_filtered,nuclei}
+    echo "$TARGET_PATH"
+}
+
+# --- MODULE 1: SUBDOMAIN ENUMERATION ---
+subdomain_enumeration() {
+    local domain=$1; local out_path=$2; local sub_dir="$out_path/subdomains"
+    echo -e "${BLUE}[*] Enumerating Subdomains for $domain...${NC}"
+    
+    assetfinder --subs-only "$domain" > "$sub_dir/assetfinder.txt"
+    subfinder -d "$domain" -silent -o "$sub_dir/subfinder.txt"
+    #curl -s "https://crt.sh/?q=%25.$domain&output=json" | jq -r '.[].name_value' | sed 's/\*\.//g' | sort -u > "$sub_dir/crtsh.txt"
+    
+    curl -s "https://crt.sh/?q=%25.$domain&output=json" | jq -r '.[].name_value' 2>/dev/null | sed 's/\*\.//g' | sort -u > "$sub_dir/crtsh.txt" 
+    findomain -t "$domain" -u "$sub_dir/findomain.txt" &>/dev/null
+    knockpy -d "$domain" --recon --json > "$sub_dir/knockpy_raw.json"
+    cat "$sub_dir/knockpy_raw.json" | jq -r 'keys[]' 2>/dev/null >> "$sub_dir/knockpy.txt"
+   
+
+    timeout 500 python3 /opt/subscraper/subscraper.py -d "$domain"  -silent -o "$sub_dir/active_subscraper.txt"  2>/dev/null
+    
+    if [[ -n "$GITHUB_TOKEN" ]]; then
+        python3 /opt/github-search/github-subdomains.py -t "$GITHUB_TOKEN" -d "$domain" > "$sub_dir/github.txt"
+    fi
+    echo -e "${YELLOW}  -> Brute-forcing with PureDNS...${NC}"
+    #~/go/bin/puredns bruteforce /usr/share/seclists/Discovery/DNS/subdomains-top1million-110000.txt "$domain" \
+    #    -r /usr/share/seclists/Discovery/DNS/resolvers.txt --quiet > "$sub_dir/brute.txt"
+    cat "$sub_dir/"*.txt | sort -u | grep -E "\.${domain}$" > "$sub_dir/all_unique_subdomains.txt"
+    #find "$sub_dir" -type f -name "*.txt" ! -name "all_unique_subdomains.txt" -delete
+    
+}
+
+# --- MODULE 2: HTTPX ENUMERATION ---
+httpx_enumeration() {
+    local domain=$1; local out_path=$2; local sub_file="$out_path/subdomains/all_unique_subdomains.txt"
+    local httpx_dir="$out_path/httpx"
+    echo -e "${BLUE}[*] Probing Alive Hosts...${NC}"
+    
+    cat "$sub_file" | ~/go/bin/httpx  -sc -title -td -ip -silent -o "$httpx_dir/httpx_full.txt"
+    cat "$httpx_dir/httpx_full.txt" | awk '{print $1}' | sort -u > "$httpx_dir/alive_urls.txt"
+
+    #todo portscanning
+}
+
+# --- MODULE 3: SCREENSHOTS ---
+screenshots_module() {
+    local out_path=$2
+    local alive_file="$out_path/httpx/alive_urls.txt"
+    local screen_dir="$out_path/screenshots"
+    
+    echo -e "${BLUE}[*] Capturing Screenshots with gowitness...${NC}"
+
+    if [[ ! -s "$alive_file" ]]; then
+        echo -e "${RED}[!] No alive URLs to screenshot.${NC}"
+        return
+    fi
+
+    # Using the new flags:
+    # --write-db: Enables SQLite logging
+    # --write-db-uri: Specifies the file path (must use the sqlite:// prefix)
+    # -s: Specifies where the actual images (.jpeg) go
+    
+    gowitness scan file -f "$alive_file" \
+        -s "$screen_dir/" \
+        --write-db \
+        --write-db-uri "sqlite://$screen_dir/gowitness.sqlite3" \
+        --threads 10 \
+        --timeout 30 \
+        -q
+        
+    echo -e "${GREEN}[+] Screenshots and database saved in: $screen_dir/${NC}"
+}
+#gau,waybackurls,katana,nlinkfinder,sourcemapper,gospider
+# --- MODULE 4: JAVASCRIPT ENUM ---
+javascript_enumeration() {
+    local domain=$1; local out_path=$2; local alive_file="$out_path/httpx/alive_urls.txt"
+    local js_dir="$out_path/javascript"
+    echo -e "${BLUE}[*] Extracting JS and Endpoints...${NC}"
+    
+    
+    cat "$alive_file" | ~/go/bin/subjs -c 40 > "$js_dir/subjs_links.txt"
+    ~/go/bin/gau "$domain" --subs > "$js_dir/gau.txt"
+    ~/go/bin/waybackurls "$domain" > "$js_dir/wayback.txt"
+    ~/go/bin/katana -list "$alive_file" -jc -d 2 -silent -o "$js_dir/katana.txt"
+    xnLinkFinder -i "$js_dir/katana.txt" \
+    -o "$js_dir/xn_links.txt" \
+    -op "$js_dir/xn_params.txt" \
+    -os "$js_dir/xn_secrets.txt" \
+    -sf "$domain" \
+    -d 2 \
+    -ow \
+    --no-banner 
+    grep "\.map" "$js_dir/katana.txt" | while read -r map_url; do
+        ~/go/bin/sourcemapper map -url "$map_url" -output "$js_dir/source_maps" 
+    done
+    gospider -S "$alive_file" -d 2 -c 10 -o "$js_dir/gospider_out" --other-source 
+    cat "$js_dir/subjs_links.txt" "$js_dir/katana.txt" | sort -u > "$js_dir/js_links_master.txt"
+    while read -r url; do
+        # Extracting URLs/Paths
+        ~/go/bin/jsluice urls "$url" >> "$js_dir/jsluice_endpoints.json" 
+        # Extracting Secrets
+        ~/go/bin/jsluice secrets "$url" >> "$js_dir/jsluice_secrets.json" 
+    done < "$js_dir/js_links_master.txt"
+    cat "$alive_file" | hakrawler -d 2 > "$js_dir/hakrawler.txt"
+
+    grep -Ei "\.php|\.asp|\.aspx|\.jsp|api|v[0-9]|json" "$alive_file" | head -n 50 > "$js_dir/arjun_targets.txt"
+    arjun -i "$js_dir/arjun_targets.txt" \
+          -m GET \
+          --passive \
+          -t 10 \
+          -oT "$js_dir/arjun_params.txt" \
+          --rate-limit 10 \
+          --stable &>/dev/null
+    # Ensure all endpoints are merged and JS isolated
+    cat "$js_dir/"*.txt | sort -u > "$js_dir/all_endpoints.txt"
+    grep -Ei "\.js($|\?)" "$js_dir/all_endpoints.txt" | sort -u > "$js_dir/js_links.txt"
+}
+
+# --- MODULE 5: JAVASCRIPT FILTER ---
+filtering_javascript() {
+    local domain=$1
+    local out_path=$2
+    local all_links="$out_path/javascript/all_endpoints.txt"
+    local js_links="$out_path/javascript/js_links.txt"
+    local filtered_dir="$out_path/js_filtered"
+
+    echo -e "${BLUE}[*] Running Ultimate Hunter Filter for $domain...${NC}"
+
+    if [[ ! -s "$all_links" ]]; then
+        echo -e "${RED}[!] No endpoints found to filter.${NC}"
+        return
+    fi
+
+    # --- 1. THE "CROWN JEWELS" KEYWORDS ---
+    # Targets: Admin panels, internal tools, auth bypasses, and PII
+    echo -e "${YELLOW}  -> Filtering for High-Value keywords...${NC}"
+    local high_val="api|v[0-9]|auth|login|admin|password|token|config|secret|key|id_rsa|env|debug|staging|dev|sql|db|database|backup|upload|setup|security|internal|remote|root|shell|cmd|exec|validate|verify|manage|private|hidden|deprecated|obsolete|alpha|beta|temp|test|dummy|role|is_admin|privilege|membership|permission|access|authorized|internal_user"
+    
+    grep -Ei "$high_val" "$all_links" | sort -u > "$filtered_dir/high_priority_links.txt"
+
+    # --- 2. THE "PARAMETER HUNT" (SSRF, LFI, Redirects) ---
+    # Targets: Parameters known to be vulnerable to injection or redirection
+    echo -e "${YELLOW}  -> Hunting for vulnerable parameters...${NC}"
+    local params="url=|uri=|path=|dest=|redirect=|next=|page=|file=|document=|folder=|root=|dir=|load=|include=|view=|show=|template=|data=|query=|search=|id=|user=|role=|profile=|edit=|modify=|update=|delete=|remove=|download=|fetch=|request=|proxy="
+    
+    grep -Ei "$params" "$all_links" | sort -u > "$filtered_dir/vulnerable_parameters.txt"
+
+    # --- 3. MASSIVE EXTENSION LIST ---
+    # Targets: Configs, Source Code, Databases, and Backups
+    echo -e "${YELLOW}  -> Searching for sensitive file extensions...${NC}"
+    local ext="\.json|\.xml|\.yaml|\.yml|\.sql|\.db|\.sqlite|\.log|\.conf|\.config|\.env|\.bak|\.old|\.swp|\.save|\.tmp|\.temp|\.zip|\.rar|\.tar|\.gz|\.7z|\.txt|\.doc|\.docx|\.xls|\.xlsx|\.pdf|\.jsp|\.php|\.asp|\.aspx|\.py|\.rb|\.go|\.java|\.sh|\.bat|\.git|\.svn|\.hg|\.csv|\.pem|\.crt|\.p12|\.ppk"
+    
+    grep -Ei "$ext" "$all_links" | sort -u > "$filtered_dir/sensitive_files.txt"
+
+    # --- 4. CLOUD & THIRD-PARTY INFRASTRUCTURE ---
+    # Targets: Hardcoded cloud storage and external service leaks
+    echo -e "${YELLOW}  -> Extracting Cloud & External assets...${NC}"
+    local cloud="s3\.amazonaws|digitaloceanspaces|blob\.core\.windows\.net|firebaseio\.com|googleapi|googleapis|herokuapp|cloudfront|elasticbeanstalk|azure|okta|auth0|twilio|sendgrid|stripe|paypal|slack|discord|webhook"
+    
+    grep -Ei "$cloud" "$all_links" | sort -u > "$filtered_dir/cloud_exposure.txt"
+
+    # --- 5. JS ANALYSIS (Jsluice) ---
+    if [[ -s "$js_links" ]]; then
+        echo -e "${YELLOW}  -> Deep scanning JS for Secrets...${NC}"
+        # We process the first 100 links to be thorough but efficient
+        head -n 100 "$js_links" | while read -r url; do 
+            jsluice secrets "$url" >> "$filtered_dir/js_secrets.json" 2>/dev/null
+        done
+    fi
+
+    # --- OUTPUT SUMMARY ---
+    echo -e "${GREEN}[+] Ultimate Filtering complete!${NC}"
+    echo -e "${BLUE}  - High Priority:   $(wc -l < "$filtered_dir/high_priority_links.txt")${NC}"
+    echo -e "${BLUE}  - Vuln Parameters: $(wc -l < "$filtered_dir/vulnerable_parameters.txt")${NC}"
+    echo -e "${BLUE}  - Sensitive Files: $(wc -l < "$filtered_dir/sensitive_files.txt")${NC}"
+    echo -e "${BLUE}  - Cloud Links:     $(wc -l < "$filtered_dir/cloud_exposure.txt")${NC}"
+}
+
+# --- MODULE 6: NUCLEI ---
+run_nuclei() {
+    local out_path=$2; local alive_file="$out_path/httpx/alive_urls.txt"
+    local nuclei_dir="$out_path/nuclei"
+    echo -e "${BLUE}[*] Running Nuclei Scan...${NC}"
+    
+    nuclei -l "$alive_file" -severity low,medium,high,critical -as -silent -o "$nuclei_dir/nuclei_results.txt"
+}
+
+# --- MAIN EXECUTION ---
+banner
+mkdir -p "$OUTPUT_DIR"
+
+while read -r domain; do
+    [[ -z "$domain" ]] && continue
+    echo -e "${YELLOW}>>> Target: $domain <<<${NC}"
+    
+    TARGET_PATH=$(create_workspace "$domain")
+
+    [[ ! "$SKIP_MODULES" =~ "subdomain" ]] && subdomain_enumeration "$domain" "$TARGET_PATH"
+    [[ ! "$SKIP_MODULES" =~ "httpx" ]] && httpx_enumeration "$domain" "$TARGET_PATH"
+    [[ ! "$SKIP_MODULES" =~ "screenshots" ]] && screenshots_module "$domain" "$TARGET_PATH"
+    [[ ! "$SKIP_MODULES" =~ "js_enum" ]] && javascript_enumeration "$domain" "$TARGET_PATH"
+    [[ ! "$SKIP_MODULES" =~ "js_filter" ]] && filtering_javascript "$domain" "$TARGET_PATH"
+    [[ ! "$SKIP_MODULES" =~ "nuclei" ]] && run_nuclei "$domain" "$TARGET_PATH"
+
+    echo -e "${GREEN}[+] Finished: $domain${NC}\n"
+done < "$LIST"
+
+echo -e "${GREEN}[!] All targets processed. Results in: $OUTPUT_DIR${NC}"
